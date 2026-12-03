@@ -1,0 +1,59 @@
+rules_version = '2';
+
+// Troque os dois e-mails abaixo pelos mesmos colocados em js/config.js.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isCasal() {
+      return request.auth != null
+        && request.auth.token.email in ['EMAIL_DO_WRANCLER@exemplo.com', 'EMAIL_DA_JENIFER@exemplo.com'];
+    }
+
+    // Valores sempre em centavos inteiros e positivos.
+    function lancamentoValido() {
+      let d = request.resource.data;
+      return d.valor is int && d.valor > 0
+        && d.tipo in ['entrada', 'saida']
+        && d.data is string && d.data.size() == 10
+        && d.excluido is bool;
+    }
+
+    function metaValida() {
+      let d = request.resource.data;
+      return d.nome is string && d.nome.size() > 0
+        && d.valorObjetivo is int && d.valorObjetivo > 0;
+    }
+
+    match /couples/{coupleId} {
+      // Lançamentos: qualquer um dos dois cria/edita.
+      // Apagar de verdade só é permitido se já estiver na lixeira.
+      match /entries/{id} {
+        allow read: if isCasal();
+        allow create, update: if isCasal() && lancamentoValido();
+        allow delete: if isCasal() && resource.data.excluido == true;
+      }
+
+      match /goals/{id} {
+        allow read: if isCasal();
+        allow create, update: if isCasal() && metaValida();
+        allow delete: if false; // metas só vão para a lixeira
+      }
+
+      match /plans/{mes} {
+        allow read, create, update: if isCasal();
+        allow delete: if false;
+      }
+
+      match /settings/{id} {
+        allow read, create, update: if isCasal();
+        allow delete: if false;
+      }
+
+      // Registro de alterações: só se acrescenta. Ninguém edita ou apaga.
+      match /audit/{id} {
+        allow read, create: if isCasal();
+        allow update, delete: if false;
+      }
+    }
+  }
+}
