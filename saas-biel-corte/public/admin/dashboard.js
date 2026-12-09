@@ -221,10 +221,28 @@ btnUnlock.addEventListener("click", () => {
     if (barbeiro && pinDoBarbeiro && pinDigitado === pinDoBarbeiro) {
       liberarAcesso(barbeiro.id, barbeiro.name);
     } else {
-      loginError.style.display = "block";
+      registrarTentativaErrada();
     }
   }
 });
+
+// 🔒 5 PINs errados seguidos: trava o botão por 30 segundos
+let tentativasErradas = 0;
+function registrarTentativaErrada() {
+  loginPinInput.value = "";
+  tentativasErradas++;
+  loginError.textContent = "PIN Incorreto!";
+  loginError.style.display = "block";
+  if (tentativasErradas < 5) return;
+  tentativasErradas = 0;
+  btnUnlock.disabled = true;
+  loginError.textContent = "Muitas tentativas. Aguarde 30 segundos.";
+  setTimeout(() => {
+    btnUnlock.disabled = false;
+    loginError.textContent = "PIN Incorreto!";
+    loginError.style.display = "none";
+  }, 30000);
+}
 
 function liberarAcesso(role, name) {
   // 🔥 CORREÇÃO: Salva em localStorage usando tenantId consistente

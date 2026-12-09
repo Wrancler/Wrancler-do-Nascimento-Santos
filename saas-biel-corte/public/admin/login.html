@@ -2,6 +2,8 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
+  <!-- 🔓 O acesso ao painel é pelo PIN: esta página só leva direto para o painel, mantendo a barbearia do link -->
+  <script>location.replace("dashboard.html" + location.search + location.hash);</script>
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Admin • Login</title>
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -67,6 +69,5 @@
   </main>
 
   <script>document.getElementById("year").textContent = new Date().getFullYear();</script>
-  <script type="module" src="login.js"></script>
 </body>
 </html>

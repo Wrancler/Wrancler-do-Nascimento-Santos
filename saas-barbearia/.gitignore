@@ -1,0 +1,3 @@
+# Pasta onde o app do Claude salva os arquivos enviados no chat (prints de teste etc.).
+# Fica fora do GitHub e do Vercel.
+Claude outputs/
