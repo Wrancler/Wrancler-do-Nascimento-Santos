@@ -49,10 +49,41 @@
     #billingModal.is-open .premium-sheet {
       animation: premiumModal 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
     }
+
+    /* 🔒 TELA DE LOGIN DO BARBEIRO */
+    #lockScreen { position: fixed; inset: 0; background: rgba(10,10,10,0.98); z-index: 9999; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
+    .lock-box { background: #161616; border: 1px solid #E2E8F0; border-radius: 24px; padding: 32px 24px; width: 100%; max-width: 360px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.5); box-sizing: border-box; }
+
+    /* 🕐 MEUS HORÁRIOS */
+    .hr-ajuda { color: #888; font-size: 13px; margin: -8px 0 16px 0; line-height: 1.5; }
+    .hr-rotulo { display: block; color: #ccc; font-size: 13px; margin-bottom: 8px; }
+    .hr-dia { background: #111; border: 1px solid #222; border-radius: 12px; padding: 12px 14px; margin-top: 10px; }
+    .hr-check { display: flex; align-items: center; gap: 8px; color: #ccc; font-size: 14px; cursor: pointer; margin: 10px 0 6px 0; }
+    .hr-check input { width: 18px; height: 18px; accent-color: #4CAF50; }
+    .hr-titulo { margin: 0; }
+    .hr-titulo strong { color: #fff; }
+    .hr-status { margin-left: auto; color: #888; font-size: 12px; }
+    .hr-linha { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 8px; }
+    .hr-linha label { display: flex; flex-direction: column; gap: 4px; color: #888; font-size: 12px; min-width: 0; }
+    .hr-linha .premium-input { padding: 10px 8px; width: 100%; min-width: 0; font-size: 15px; }
   </style>
 </head>
 
 <body>
+  <!-- 🔒 LOGIN: cada barbeiro entra com o próprio PIN (fica lembrado no celular até tocar em "Sair") -->
+  <div id="lockScreen">
+    <div class="lock-box">
+      <h2 style="color: #E2E8F0; margin-top: 0; margin-bottom: 8px;">Acesso ao Painel</h2>
+      <p style="color: #888; font-size: 13px; margin-bottom: 24px;">Selecione o seu nome e digite o seu PIN</p>
+      <select id="loginUserSelect" class="premium-input" style="margin-bottom: 16px; text-align: center;">
+        <option value="">A carregar...</option>
+      </select>
+      <input type="password" inputmode="numeric" pattern="[0-9]*" id="loginPinInput" class="premium-input" placeholder="****" style="text-align: center; font-size: 24px; letter-spacing: 10px; margin-bottom: 24px;" maxlength="6" autocomplete="off">
+      <button id="btnUnlock" class="premium-btn-main" style="margin-top: 0;">Entrar</button>
+      <div id="loginError" style="color: #ff5555; font-size: 13px; margin-top: 12px; display: none;"></div>
+    </div>
+  </div>
+
   <header class="hero" style="padding-bottom: 10px;">
     <div class="hero__bg"></div>
     <div class="container hero__content">
@@ -64,12 +95,13 @@
             </div>
             <div class="brand__info">
               <div class="brand__name">Painel Admin</div>
-              <div class="brand__tag" style="color: #E2E8F0;">Gestão de Agenda</div>
+              <div class="brand__tag" id="tagUsuario" style="color: #E2E8F0;">Gestão de Agenda</div>
             </div>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end;">
             <button id="btnConfig" style="background: transparent; color: #888; border: 1px solid #333; border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;">⚙️ Config</button>
             <button id="btnFinanceiro" style="background: #222; color: #E2E8F0; border: 1px solid #333; border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;">💰 Financeiro</button>
+            <button id="btnSair" style="display: none; background: transparent; color: #ff5555; border: 1px solid #442222; border-radius: 10px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;">Sair</button>
           </div>
         </div>
       </div>
@@ -85,13 +117,13 @@
       </div>
 
       <div class="premium-card">
-        <h3>Meus Serviços (Preços e Duração)</h3>
+        <h3>Serviços da Barbearia (valem para os dois)</h3>
         <div id="configServicesList"></div>
         <button id="btnAddNewService" class="premium-btn-secondary" style="margin-top: 16px;">+ Adicionar Novo Serviço</button>
       </div>
 
       <div class="premium-card">
-        <h3>Barbeiros</h3>
+        <h3>Meu Acesso</h3>
         <div id="configTeamList"></div>
       </div>
       

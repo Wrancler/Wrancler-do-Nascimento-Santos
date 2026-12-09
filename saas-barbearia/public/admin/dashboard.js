@@ -1,8 +1,9 @@
-import { collection, query, where, getDocs, doc, updateDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { collection, query, where, getDocs, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 import { db } from "../../firebase/config.js";
 import { getTenantConfig } from "../../firebase/tenants.js";
 // 🔥 CORREÇÃO: Importando a função oficial que escreve no Público e Privado
 import { createAppointment } from "../../firebase/createAppointment.js";
+import { horariosDoDia, intervaloDoBarbeiro } from "../../services/horarios.js";
 
 function getParam(name) { return new URLSearchParams(window.location.search).get(name); }
 const tenantId = getParam("tenant") || "tenant-demo";
@@ -18,26 +19,29 @@ let selectedBlockTime = null;
 let currentSnapshotUnsubscribe = null;
 let servicesData = []; 
 let profissionaisConfig = []; 
-let agendaInterval = null;   // 🔥 de quantos em quantos minutos começam os horários (⚙️ Config)
-let financePinConfig = null; // PIN do financeiro já carregado (evita uma leitura a cada clique)
+let agendaInterval = null;   // intervalo geral antigo (só vale para quem ainda não salvou o próprio)
+let hoursByProf = {};        // 🕐 horário de cada barbeiro (semana, datas especiais e intervalo)
+
+// 🔒 LOGIN POR BARBEIRO: cada um entra com o próprio PIN e só vê a própria agenda e o próprio financeiro
+let meuId = null;            // barbeiro logado
+let meuNome = "";
+let pinsConfig = null;       // PINs ficam em tenantsPrivate/<barbearia> (o site do cliente não lê este documento)
+let tentativasErradas = 0;
+const chaveLogin = "painelLogin_" + tenantId;
 
 initDashboard();
 
 const btnFinanceiro = document.getElementById("btnFinanceiro");
 if (btnFinanceiro) {
-  btnFinanceiro.addEventListener("click", async () => {
-    let pinCorreto = financePinConfig;
-    if (!pinCorreto) {
-      try { pinCorreto = (await getTenantConfig(tenantId)).financePin; }
-      catch (e) { console.error(e); return alert("Sem conexão com o servidor. Tente de novo."); }
-    }
-    const pinDigitado = prompt("🔒 Digite o PIN do Gestor para aceder ao Financeiro:");
+  btnFinanceiro.addEventListener("click", () => {
+    if (!meuId) return;
+    const pinDigitado = prompt(`🔒 ${meuNome}, digite o seu PIN para ver o seu financeiro:`);
     if (pinDigitado === null) return; 
-    if (pinCorreto && pinDigitado === String(pinCorreto)) {
-      sessionStorage.setItem("crachaFinanceiro", pinDigitado);
+    if (pinsConfig && pinsConfig[meuId] && String(pinDigitado).trim() === String(pinsConfig[meuId])) {
+      sessionStorage.setItem("crachaFinanceiro", JSON.stringify({ id: meuId, pin: String(pinDigitado).trim() }));
       window.location.href = `financeiro.html?tenant=${encodeURIComponent(tenantId)}`;
     } else {
-      alert("❌ Senha incorreta! Acesso negado.");
+      alert("❌ PIN incorreto! Acesso negado.");
     }
   });
 }
@@ -62,38 +66,19 @@ async function initDashboard() {
     servicesData = config.services || []; 
     profissionaisConfig = config.professionals || []; 
     agendaInterval = Number(config.slotInterval) > 0 ? Number(config.slotInterval) : null;
-    financePinConfig = config.financePin || null;
+    hoursByProf = config.hoursByProf || {};
     
     // 🔥 GATILHO DE FATURAÇÃO
     if (config.vencimento) {
       verificarFaturamento(config.vencimento);
     }
 
-    blockProfSelect.innerHTML = '<option value="">A carregar profissionais...</option>';
-    if (mainProfFilter) mainProfFilter.innerHTML = '<option value="todos">Todos os Barbeiros</option>';
-    manualProfSelect.innerHTML = '<option value="">Selecione o Barbeiro...</option>';
-    manualServiceSelect.innerHTML = '<option value="">Selecione o Serviço...</option>';
-
-    if (config.professionals) {
-      blockProfSelect.innerHTML = "";
-      config.professionals.forEach(p => {
-        const opt1 = document.createElement("option"); opt1.value = p.id; opt1.textContent = p.name;
-        blockProfSelect.appendChild(opt1);
-
-        if (mainProfFilter) {
-          const opt2 = document.createElement("option"); opt2.value = p.id; opt2.textContent = p.name;
-          mainProfFilter.appendChild(opt2);
-        }
-
-        const opt3 = document.createElement("option"); opt3.value = p.id; opt3.textContent = p.name;
-        manualProfSelect.appendChild(opt3);
-      });
-    }
-
     preencherServicosManual();
-    
-    renderConfigPanel();
-  } catch(e) { console.error("Erro config", e); }
+  } catch(e) {
+    console.error("Erro config", e);
+    mostrarErroLogin("Sem conexão com o servidor. Atualize a página.");
+    return;
+  }
 
   blockProfSelect.addEventListener("change", renderBlockSlots);
   if (mainProfFilter) mainProfFilter.addEventListener("change", renderAppointmentsList);
@@ -101,6 +86,120 @@ async function initDashboard() {
   manualServiceSelect.addEventListener("change", updateManualSlots);
   manualTimeSelect.addEventListener("change", () => { btnConfirmManual.disabled = !manualTimeSelect.value; });
 
+  await prepararLogin();
+}
+
+// ==========================================
+// 🔒 LOGIN DO BARBEIRO (PIN)
+// ==========================================
+const lockScreen = document.getElementById("lockScreen");
+const loginUserSelect = document.getElementById("loginUserSelect");
+const loginPinInput = document.getElementById("loginPinInput");
+const btnUnlock = document.getElementById("btnUnlock");
+
+function mostrarErroLogin(msg) {
+  const el = document.getElementById("loginError");
+  if (!el) return;
+  el.textContent = msg; el.style.display = "block";
+}
+
+async function carregarPins() {
+  try {
+    const snap = await getDoc(doc(db, "tenantsPrivate", tenantId));
+    pinsConfig = snap.exists() ? (snap.data().pins || {}) : {};
+  } catch (e) {
+    console.error("Erro ao ler os PINs:", e);
+    pinsConfig = null;
+  }
+  return pinsConfig;
+}
+
+async function prepararLogin() {
+  loginUserSelect.innerHTML = '<option value="">Selecione o seu nome...</option>';
+  profissionaisConfig.forEach(p => loginUserSelect.appendChild(new Option(p.name, p.id)));
+
+  const pins = await carregarPins();
+  if (pins === null) { mostrarErroLogin("Sem conexão com o servidor. Atualize a página."); return; }
+
+  // login lembrado neste celular (vale até tocar em "Sair" ou o PIN ser trocado)
+  let salvo = null;
+  try { salvo = JSON.parse(localStorage.getItem(chaveLogin) || "null"); } catch (e) { salvo = null; }
+  if (salvo && salvo.id && pins[salvo.id] && String(pins[salvo.id]) === String(salvo.pin) && profissionaisConfig.some(p => p.id === salvo.id)) {
+    meuId = salvo.id;
+    lockScreen.style.display = "none";
+    iniciarPainel();
+    return;
+  }
+  try { localStorage.removeItem(chaveLogin); } catch (e) {}
+  lockScreen.style.display = "flex";
+}
+
+async function entrar() {
+  const id = loginUserSelect.value;
+  const pin = loginPinInput.value.trim();
+  if (!id) return mostrarErroLogin("Selecione o seu nome.");
+  if (!pin) return mostrarErroLogin("Digite o seu PIN.");
+  if (pinsConfig === null) await carregarPins();
+  if (pinsConfig === null) return mostrarErroLogin("Sem conexão com o servidor. Tente de novo.");
+  if (!pinsConfig[id]) return mostrarErroLogin("PIN ainda não cadastrado para este barbeiro.");
+
+  if (pin !== String(pinsConfig[id])) {
+    loginPinInput.value = "";
+    tentativasErradas++;
+    if (tentativasErradas >= 5) {
+      tentativasErradas = 0;
+      btnUnlock.disabled = true;
+      mostrarErroLogin("Muitas tentativas. Aguarde 30 segundos.");
+      setTimeout(() => { btnUnlock.disabled = false; mostrarErroLogin(""); document.getElementById("loginError").style.display = "none"; }, 30000);
+      return;
+    }
+    return mostrarErroLogin("PIN incorreto!");
+  }
+
+  tentativasErradas = 0;
+  try { localStorage.setItem(chaveLogin, JSON.stringify({ id, pin })); } catch (e) {}
+  meuId = id;
+  loginPinInput.value = "";
+  document.getElementById("loginError").style.display = "none";
+  lockScreen.style.display = "none";
+  iniciarPainel();
+}
+
+if (btnUnlock) btnUnlock.addEventListener("click", entrar);
+if (loginPinInput) loginPinInput.addEventListener("keydown", (e) => { if (e.key === "Enter") entrar(); });
+
+const btnSair = document.getElementById("btnSair");
+if (btnSair) {
+  btnSair.addEventListener("click", () => {
+    if (!confirm("Sair do painel neste aparelho?")) return;
+    try { localStorage.removeItem(chaveLogin); } catch (e) {}
+    sessionStorage.removeItem("crachaFinanceiro");
+    window.location.reload();
+  });
+}
+
+// Depois do login: o painel mostra só o barbeiro logado
+function iniciarPainel() {
+  const eu = profissionaisConfig.find(p => p.id === meuId);
+  meuNome = eu ? eu.name : meuId;
+
+  const tag = document.getElementById("tagUsuario");
+  if (tag) tag.textContent = `Olá, ${meuNome}`;
+  if (btnSair) btnSair.style.display = "inline-block";
+
+  [blockProfSelect, manualProfSelect].forEach(sel => {
+    sel.innerHTML = "";
+    sel.appendChild(new Option(meuNome, meuId));
+    sel.value = meuId;
+  });
+  if (mainProfFilter) {
+    mainProfFilter.innerHTML = "";
+    mainProfFilter.appendChild(new Option(meuNome, meuId));
+    mainProfFilter.value = meuId;
+    mainProfFilter.style.display = "none";
+  }
+
+  renderConfigPanel();
   renderAdminDateCards();
 }
 
@@ -221,15 +320,15 @@ function renderConfigPanel() {
   const teamList = document.getElementById("configTeamList");
   servicesList.innerHTML = ""; teamList.innerHTML = "";
 
-  renderConfigAgenda(servicesList);
+  renderMeusHorarios(servicesList);
 
-  profissionaisConfig.forEach(p => {
-    teamList.innerHTML += `
-      <div class="config-list-item">
-        <div><strong>${p.name}</strong><br><span>👑 Gestor/Barbeiro</span></div>
-        <div style="color: #4CAF50; font-size: 12px;">Ativo</div>
-      </div>`;
-  });
+  // 🔒 só o barbeiro logado (um não vê os dados do outro)
+  teamList.innerHTML = `
+    <div class="config-list-item">
+      <div><strong>${esc(meuNome)}</strong><br><span>👑 Gestor/Barbeiro • só você vê sua agenda e seu financeiro</span></div>
+      <button id="btnTrocarPin" style="background:transparent; border:1px solid #444; color:#E2E8F0; border-radius:8px; padding:6px 10px; cursor:pointer; font-size:12px;">🔑 Trocar PIN</button>
+    </div>`;
+  document.getElementById("btnTrocarPin").addEventListener("click", trocarMeuPin);
 
   servicesData.forEach((s, index) => {
     servicesList.innerHTML += `
@@ -287,55 +386,240 @@ function renderConfigPanel() {
   });
 }
 
-// 🔥 CARTÃO "HORÁRIOS DA AGENDA": o gestor escolhe de quantos em quantos minutos os horários começam
-function renderConfigAgenda(servicesList) {
-  let box = document.getElementById("configAgendaBox");
-  if (!box) {
-    const cardServicos = servicesList.closest(".premium-card");
-    box = document.createElement("div");
-    box.id = "configAgendaBox";
-    box.className = "premium-card";
-    cardServicos.parentNode.insertBefore(box, cardServicos);
-  }
-  const texto = agendaInterval
-    ? `De ${agendaInterval} em ${agendaInterval} minutos`
-    : "Segue a duração de cada serviço";
-  box.innerHTML = `
-    <h3>🕐 Horários da Agenda</h3>
-    <div class="config-list-item">
-      <div><strong>${texto}</strong><br><span>Vale para o site do cliente e para o painel.</span></div>
-      <button id="btnEditarIntervalo" style="background:transparent; border:1px solid #444; color:#E2E8F0; border-radius:8px; padding:6px 10px; cursor:pointer; font-size:12px;">✏️ Alterar</button>
-    </div>`;
-  document.getElementById("btnEditarIntervalo").addEventListener("click", editarIntervaloAgenda);
-}
-
-async function editarIntervaloAgenda() {
-  const resp = prompt(
-    "De quantos em quantos minutos os horários devem começar?\n\n" +
-    "60 = 09:00, 10:00, 11:00...\n30 = 09:00, 09:30, 10:00...\n\n" +
-    "Digite 0 para seguir a duração de cada serviço.",
-    agendaInterval || 0
-  );
-  if (resp === null) return;
-  const txt = String(resp).trim();
-  const n = Number(txt);
-  if (txt === "" || !Number.isInteger(n) || n < 0 || (n > 0 && (n < 5 || n > 240))) {
-    return alert("Valor inválido. Use minutos inteiros entre 5 e 240, ou 0.");
-  }
-  const novo = n === 0 ? null : n;
-  if (novo === agendaInterval) return;
-
+// ==========================================
+// 🔑 TROCAR O PRÓPRIO PIN
+// ==========================================
+async function trocarMeuPin() {
+  const atual = prompt("Digite o seu PIN atual:");
+  if (atual === null) return;
+  if (!pinsConfig || String(atual).trim() !== String(pinsConfig[meuId])) return alert("❌ PIN atual incorreto.");
+  const novo = prompt("Digite o novo PIN (de 4 a 6 números):");
+  if (novo === null) return;
+  const novoPin = String(novo).trim();
+  if (!/^\d{4,6}$/.test(novoPin)) return alert("O PIN precisa ter de 4 a 6 números.");
+  const repetido = prompt("Repita o novo PIN:");
+  if (repetido === null) return;
+  if (String(repetido).trim() !== novoPin) return alert("Os PINs não conferem. Nada foi alterado.");
   try {
-    await updateDoc(doc(db, "tenants", tenantId), { slotInterval: novo || 0 });
-    agendaInterval = novo;
-    renderConfigPanel(); renderBlockSlots(); updateManualSlots();
-    alert(novo
-      ? `✅ Pronto! Os horários agora começam de ${novo} em ${novo} minutos.`
-      : "✅ Pronto! Os horários agora seguem a duração de cada serviço.");
+    await setDoc(doc(db, "tenantsPrivate", tenantId), { pins: { [meuId]: novoPin } }, { merge: true });
+    pinsConfig[meuId] = novoPin;
+    try { localStorage.setItem(chaveLogin, JSON.stringify({ id: meuId, pin: novoPin })); } catch (e) {}
+    alert("✅ PIN alterado! Nos outros aparelhos, entre de novo com o PIN novo.");
   } catch (e) {
     console.error(e);
     alert("❌ Não foi possível gravar. Verifique a internet e tente de novo.");
   }
+}
+
+// ==========================================
+// 🕐 MEUS HORÁRIOS (cada barbeiro define o seu)
+// ==========================================
+const NOMES_DIAS = { 1: "Segunda", 2: "Terça", 3: "Quarta", 4: "Quinta", 5: "Sexta", 6: "Sábado", 0: "Domingo" };
+const ORDEM_DIAS = [1, 2, 3, 4, 5, 6, 0];
+const OPCOES_INTERVALO = [15, 20, 30, 40, 45, 60, 90, 120];
+
+function hojeIso() {
+  const n = new Date();
+  return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+}
+function paraMin(hhmm) { const [h, m] = String(hhmm).split(":").map(Number); return h * 60 + m; }
+
+// ["09:00-12:00","14:00-19:00"] -> { abre:"09:00", fecha:"19:00", pausa:true, pausaIni:"12:00", pausaFim:"14:00" }
+function periodosParaForm(periodos) {
+  if (!Array.isArray(periodos) || !periodos.length) return null;
+  const p = periodos.map(x => x.split("-"));
+  const f = { abre: p[0][0], fecha: p[p.length - 1][1], pausa: false, pausaIni: "12:00", pausaFim: "14:00" };
+  if (p.length > 1) { f.pausa = true; f.pausaIni = p[0][1]; f.pausaFim = p[1][0]; }
+  return f;
+}
+
+// lê um bloco "Abre / Fecha / Pausa" e devolve os períodos, ou { erro }
+function lerTurnos(box, rotulo) {
+  const abre = box.querySelector(".hr-abre").value;
+  const fecha = box.querySelector(".hr-fecha").value;
+  const temPausa = box.querySelector(".hr-pausa").checked;
+  const pIni = box.querySelector(".hr-pausa-ini").value;
+  const pFim = box.querySelector(".hr-pausa-fim").value;
+  if (!abre || !fecha) return { erro: `${rotulo}: preencha o horário que abre e o que fecha.` };
+  if (paraMin(abre) >= paraMin(fecha)) return { erro: `${rotulo}: o horário de fechar precisa ser depois do de abrir.` };
+  if (!temPausa) return { periodos: [`${abre}-${fecha}`] };
+  if (!pIni || !pFim) return { erro: `${rotulo}: preencha o início e o fim da pausa (ou desmarque a pausa).` };
+  if (!(paraMin(abre) < paraMin(pIni) && paraMin(pIni) < paraMin(pFim) && paraMin(pFim) < paraMin(fecha))) {
+    return { erro: `${rotulo}: a pausa precisa ficar entre a abertura e o fechamento.` };
+  }
+  return { periodos: [`${abre}-${pIni}`, `${pFim}-${fecha}`] };
+}
+
+function htmlTurnos(f) {
+  const v = f || { abre: "09:00", fecha: "19:00", pausa: true, pausaIni: "12:00", pausaFim: "14:00" };
+  return `
+    <div class="hr-linha"><label>Abre<input type="time" class="premium-input hr-abre" value="${v.abre}"></label><label>Fecha<input type="time" class="premium-input hr-fecha" value="${v.fecha}"></label></div>
+    <label class="hr-check"><input type="checkbox" class="hr-pausa" ${v.pausa ? "checked" : ""}> Pausa (almoço)</label>
+    <div class="hr-linha hr-linha-pausa" style="display:${v.pausa ? "grid" : "none"};"><label>Pausa de<input type="time" class="premium-input hr-pausa-ini" value="${v.pausaIni}"></label><label>até<input type="time" class="premium-input hr-pausa-fim" value="${v.pausaFim}"></label></div>`;
+}
+
+function ligarPausa(box) {
+  const chk = box.querySelector(".hr-pausa");
+  chk.addEventListener("change", () => { box.querySelector(".hr-linha-pausa").style.display = chk.checked ? "grid" : "none"; });
+}
+
+function renderMeusHorarios(servicesList) {
+  let box = document.getElementById("configHorariosBox");
+  if (!box) {
+    const cardServicos = servicesList.closest(".premium-card");
+    box = document.createElement("div");
+    box.id = "configHorariosBox";
+    box.className = "premium-card";
+    cardServicos.parentNode.insertBefore(box, cardServicos);
+  }
+  const meu = hoursByProf[meuId] || {};
+  const intervaloAtual = intervaloDoBarbeiro(hoursByProf, meuId, agendaInterval) || 0;
+
+  let dias = "";
+  ORDEM_DIAS.forEach(dia => {
+    // sem horário salvo ainda: mostra o horário que vale hoje para este dia
+    const periodos = meu.week && Array.isArray(meu.week[dia]) ? meu.week[dia] : (Array.isArray(workingHours) ? workingHours : []);
+    const f = periodosParaForm(periodos);
+    dias += `
+      <div class="hr-dia" data-dia="${dia}">
+        <label class="hr-check hr-titulo"><input type="checkbox" class="hr-aberto" ${f ? "checked" : ""}> <strong>${NOMES_DIAS[dia]}</strong> <span class="hr-status">${f ? "Aberto" : "Fechado"}</span></label>
+        <div class="hr-turnos" style="display:${f ? "block" : "none"};">${htmlTurnos(f)}</div>
+      </div>`;
+  });
+
+  const opcoes = [`<option value="0">Seguir a duração de cada serviço</option>`]
+    .concat(OPCOES_INTERVALO.map(n => `<option value="${n}">De ${n} em ${n} min${n === 60 ? " (1 hora)" : ""}</option>`));
+  if (intervaloAtual && !OPCOES_INTERVALO.includes(intervaloAtual)) opcoes.push(`<option value="${intervaloAtual}">De ${intervaloAtual} em ${intervaloAtual} min</option>`);
+
+  box.innerHTML = `
+    <h3>🕐 Meus horários — ${esc(meuNome)}</h3>
+    <p class="hr-ajuda">Só você vê e muda estes horários. Eles valem para o site do cliente e para o seu painel.</p>
+    <label class="hr-rotulo">Os horários começam de quanto em quanto tempo?</label>
+    <select id="hrIntervalo" class="premium-input">${opcoes.join("")}</select>
+    <div id="hrSemana">${dias}</div>
+    <button id="btnSalvarHorarios" class="premium-btn-main">Salvar meus horários</button>
+
+    <h3 style="margin-top: 28px;">📅 Datas especiais</h3>
+    <p class="hr-ajuda">Para abrir um dia de folga, mudar o horário de um dia (ex.: véspera de Natal) ou fechar uma data inteira.</p>
+    <div class="hr-dia" id="hrNovaData">
+      <input type="date" id="hrData" class="premium-input" min="${hojeIso()}">
+      <select id="hrDataTipo" class="premium-input" style="margin-top: 8px;">
+        <option value="fechado">🚫 Fechado o dia todo</option>
+        <option value="aberto">✅ Horário especial</option>
+      </select>
+      <div id="hrDataTurnos" class="hr-turnos" style="display:none; margin-top: 8px;">${htmlTurnos(null)}</div>
+      <button id="btnAddData" class="premium-btn-secondary">+ Adicionar data especial</button>
+    </div>
+    <div id="hrDatasLista"></div>`;
+
+  document.getElementById("hrIntervalo").value = String(intervaloAtual);
+
+  box.querySelectorAll("#hrSemana .hr-dia").forEach(diaBox => {
+    const chk = diaBox.querySelector(".hr-aberto");
+    chk.addEventListener("change", () => {
+      diaBox.querySelector(".hr-turnos").style.display = chk.checked ? "block" : "none";
+      diaBox.querySelector(".hr-status").textContent = chk.checked ? "Aberto" : "Fechado";
+    });
+    ligarPausa(diaBox);
+  });
+  ligarPausa(document.getElementById("hrDataTurnos"));
+  document.getElementById("hrDataTipo").addEventListener("change", (e) => {
+    document.getElementById("hrDataTurnos").style.display = e.target.value === "aberto" ? "block" : "none";
+  });
+  document.getElementById("btnSalvarHorarios").addEventListener("click", salvarMeusHorarios);
+  document.getElementById("btnAddData").addEventListener("click", adicionarDataEspecial);
+  renderDatasEspeciais();
+}
+
+function renderDatasEspeciais() {
+  const lista = document.getElementById("hrDatasLista");
+  if (!lista) return;
+  const datas = (hoursByProf[meuId] && hoursByProf[meuId].dates) || {};
+  const hoje = hojeIso();
+  const chaves = Object.keys(datas).filter(d => d >= hoje).sort();
+  if (!chaves.length) { lista.innerHTML = "<p class='hr-ajuda' style='margin-top: 12px;'>Nenhuma data especial marcada.</p>"; return; }
+  const sem = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
+  lista.innerHTML = chaves.map(d => {
+    const per = datas[d];
+    const txt = per.length ? per.map(p => p.replace("-", "–")).join(" e ") : "Fechado";
+    const dia = sem[new Date(d + "T12:00:00").getDay()];
+    return `
+      <div class="config-list-item" style="margin-top: 8px;">
+        <div><strong>${d.split("-").reverse().join("/")} (${dia})</strong><br><span>${per.length ? "✅ " : "🚫 "}${txt}</span></div>
+        <button class="btnRemoverData" data-data="${d}" style="background:transparent; border:none; color:#ff5555; cursor:pointer; font-size:18px;">❌</button>
+      </div>`;
+  }).join("");
+  lista.querySelectorAll(".btnRemoverData").forEach(btn => {
+    btn.addEventListener("click", async (e) => {
+      const d = e.currentTarget.getAttribute("data-data");
+      if (!confirm(`Remover a data especial ${d.split("-").reverse().join("/")}? O dia volta ao horário normal da semana.`)) return;
+      const meu = copiaDoMeuHorario();
+      delete meu.dates[d];
+      await gravarMeuHorario(meu, "✅ Data especial removida.");
+    });
+  });
+}
+
+// cópia do horário salvo do barbeiro (semana, datas e intervalo), sem datas que já passaram
+function copiaDoMeuHorario() {
+  const atual = hoursByProf[meuId] || {};
+  const hoje = hojeIso();
+  const dates = {};
+  Object.entries(atual.dates || {}).forEach(([d, p]) => { if (d >= hoje) dates[d] = p; });
+  const copia = { dates };
+  if (atual.week) copia.week = JSON.parse(JSON.stringify(atual.week));
+  if (atual.interval !== undefined) copia.interval = atual.interval;
+  return copia;
+}
+
+async function gravarMeuHorario(meu, mensagem) {
+  try {
+    // grava só o campo deste barbeiro: o horário do outro não é tocado
+    await updateDoc(doc(db, "tenants", tenantId), { [`hoursByProf.${meuId}`]: meu });
+    hoursByProf[meuId] = meu;
+    renderConfigPanel();
+    marcarDiasFechados(); renderBlockSlots(); updateManualSlots();
+    alert(mensagem);
+    return true;
+  } catch (e) {
+    console.error(e);
+    alert("❌ Não foi possível gravar. Verifique a internet e tente de novo.");
+    return false;
+  }
+}
+
+async function salvarMeusHorarios() {
+  const week = {};
+  for (const diaBox of document.querySelectorAll("#hrSemana .hr-dia")) {
+    const dia = diaBox.getAttribute("data-dia");
+    if (!diaBox.querySelector(".hr-aberto").checked) { week[dia] = []; continue; }
+    const r = lerTurnos(diaBox, NOMES_DIAS[dia]);
+    if (r.erro) return alert("⚠️ " + r.erro);
+    week[dia] = r.periodos;
+  }
+  if (ORDEM_DIAS.every(d => !week[d].length) && !confirm("Todos os dias estão marcados como fechados. Os clientes não vão conseguir agendar com você. Salvar mesmo assim?")) return;
+
+  const meu = copiaDoMeuHorario();
+  meu.week = week;
+  meu.interval = Number(document.getElementById("hrIntervalo").value) || 0;
+  await gravarMeuHorario(meu, "✅ Horários salvos! Já valem para o site do cliente.");
+}
+
+async function adicionarDataEspecial() {
+  const data = document.getElementById("hrData").value;
+  if (!data) return alert("Escolha a data.");
+  if (data < hojeIso()) return alert("Escolha uma data de hoje em diante.");
+  let periodos = [];
+  if (document.getElementById("hrDataTipo").value === "aberto") {
+    const r = lerTurnos(document.getElementById("hrDataTurnos"), "Data especial");
+    if (r.erro) return alert("⚠️ " + r.erro);
+    periodos = r.periodos;
+  }
+  const meu = copiaDoMeuHorario();
+  meu.dates[data] = periodos;
+  await gravarMeuHorario(meu, periodos.length
+    ? `✅ ${data.split("-").reverse().join("/")} aberto: ${periodos.map(p => p.replace("-", "–")).join(" e ")}.`
+    : `✅ ${data.split("-").reverse().join("/")} fechado para agendamentos.`);
 }
 
 const imageSheetOverlay = document.getElementById("imageSheetOverlay");
@@ -434,6 +718,7 @@ function renderAdminDateCards() {
     const isoDate = `${year}-${month}-${day}`;
 
     const card = document.createElement("div"); card.className = "date-card";
+    card.dataset.date = isoDate;
     
     if (i === 0) { card.classList.add("is-selected"); dateInput.value = isoDate; loadAppointments(isoDate); }
 
@@ -447,10 +732,23 @@ function renderAdminDateCards() {
     dateSlider.appendChild(card);
   }
 
+  marcarDiasFechados();
+
   setTimeout(() => {
     const selected = dateSlider.querySelector('.is-selected');
     if(selected) selected.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
   }, 100);
+}
+
+// 🕐 dias em que o barbeiro logado não atende ficam apagados no slider
+function marcarDiasFechados() {
+  document.querySelectorAll("#adminDateSlider .date-card").forEach(card => {
+    const iso = card.dataset.date;
+    if (!iso) return;
+    const fechado = horariosDoDia(hoursByProf, workingHours, meuId, iso).length === 0;
+    card.style.opacity = fechado ? "0.45" : "";
+    card.title = fechado ? "Fechado" : "";
+  });
 }
 
 function loadAppointments(dateStr) {
@@ -468,6 +766,7 @@ function loadAppointments(dateStr) {
 
       allAppointmentsForDay = allAppointmentsForDay.filter(a => {
         if (!a || !a.startTime) return false;
+        if (a.professionalId !== meuId) return false; // 🔒 cada barbeiro só vê os próprios agendamentos
         if (a.clientName === "⛔ BLOQUEIO DE AGENDA" && a.status === "cancelled") return false;
         return true;
       });
@@ -675,12 +974,14 @@ function updateManualSlots() {
   const profId = manualProfSelect.value; const serviceId = manualServiceSelect.value; const dateStr = dateInput.value;
   manualTimeSelect.innerHTML = '<option value="">Selecione o Horário...</option>'; manualTimeSelect.disabled = true; btnConfirmManual.disabled = true;
 
-  if (!profId || !serviceId || !workingHours.length) return;
+  if (!profId || !serviceId) return;
   const service = servicesData.find(s => s.id === serviceId); if (!service) return;
+  const periodosDoDia = horariosDoDia(hoursByProf, workingHours, profId, dateStr);
+  if (!periodosDoDia.length) { manualTimeSelect.innerHTML = '<option value="">Fechado neste dia</option>'; return; }
 
   const profAppointments = allAppointmentsForDay.filter(a => a.professionalId === profId && a.status !== "cancelled");
   const duracaoServico = Number(service.duration);
-  let slots = generateDynamicSlots(workingHours, profAppointments, duracaoServico, agendaInterval || duracaoServico);
+  let slots = generateDynamicSlots(periodosDoDia, profAppointments, duracaoServico, intervaloDoBarbeiro(hoursByProf, profId, agendaInterval) || duracaoServico);
 
   const now = new Date(); const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   if (dateStr === todayStr) {
@@ -727,11 +1028,13 @@ function renderBlockSlots() {
   const profId = blockProfSelect.value; const blockSlotsDiv = document.getElementById("blockSlots"); const btnConfirmBlock = document.getElementById("btnConfirmBlock"); const dateStr = dateInput.value;
   selectedBlockTime = null; btnConfirmBlock.disabled = true;
 
-  if (!workingHours.length || !profId) { blockSlotsDiv.innerHTML = "<p style='color:#888; font-size:13px;'>Configurações não carregadas.</p>"; return; }
+  if (!profId) { blockSlotsDiv.innerHTML = "<p style='color:#888; font-size:13px;'>Configurações não carregadas.</p>"; return; }
+  const periodosDoDia = horariosDoDia(hoursByProf, workingHours, profId, dateStr);
+  if (!periodosDoDia.length) { blockSlotsDiv.innerHTML = "<p style='color:#888; font-size:13px;'>Você não atende neste dia (fechado).</p>"; return; }
 
   const profAppointments = allAppointmentsForDay.filter(a => a.professionalId === profId && a.status !== "cancelled");
-  const tamanhoBloqueio = agendaInterval || 30; // 🔥 bloqueia um horário inteiro da agenda
-  let slots = generateDynamicSlots(workingHours, profAppointments, tamanhoBloqueio, tamanhoBloqueio);
+  const tamanhoBloqueio = intervaloDoBarbeiro(hoursByProf, profId, agendaInterval) || 30; // 🔥 bloqueia um horário inteiro da agenda
+  let slots = generateDynamicSlots(periodosDoDia, profAppointments, tamanhoBloqueio, tamanhoBloqueio);
 
   const now = new Date(); const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   if (dateStr === todayStr) {
@@ -758,7 +1061,7 @@ if (btnConfirmBlock) {
     const profId = blockProfSelect.value; const dateStr = dateInput.value;
     if (!selectedBlockTime) return;
     btnConfirmBlock.textContent = "A bloquear..."; btnConfirmBlock.disabled = true;
-    const time = selectedBlockTime; const [h, m] = time.split(":").map(Number); const total = h * 60 + m + (agendaInterval || 30); 
+    const time = selectedBlockTime; const [h, m] = time.split(":").map(Number); const total = h * 60 + m + (intervaloDoBarbeiro(hoursByProf, profId, agendaInterval) || 30); 
     const endH = String(Math.floor(total / 60)).padStart(2, "0"); const endM = String(total % 60).padStart(2, "0"); const endTime = `${endH}:${endM}`;
 
     try {

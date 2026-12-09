@@ -1,4 +1,4 @@
-import { collection, query, where, getDocs } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { collection, query, where, getDocs, doc, getDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 import { db } from "../../firebase/config.js";
 import { getTenantConfig } from "../../firebase/tenants.js";
 
@@ -44,21 +44,25 @@ async function initFinanceiro() {
   try {
     const config = await getTenantConfig(tenantId);
     
-    // A PORTA DO COFRE: Verifica se o utilizador digitou o PIN no Dashboard
-    const cracha = sessionStorage.getItem("crachaFinanceiro");
-    if (!config.financePin || cracha !== String(config.financePin)) {
-      alert("⚠️ Acesso Restrito: Digite o PIN correto no painel para acessar.");
+    // 🔒 A PORTA DO COFRE: só entra o barbeiro que digitou o PRÓPRIO PIN no painel,
+    // e ele vê apenas o próprio financeiro (um não vê o do outro)
+    let cracha = null;
+    try { cracha = JSON.parse(sessionStorage.getItem("crachaFinanceiro") || "null"); } catch (e) { cracha = null; }
+    let pinOk = false;
+    if (cracha && cracha.id && cracha.pin) {
+      const priv = await getDoc(doc(db, "tenantsPrivate", tenantId));
+      const pins = priv.exists() ? (priv.data().pins || {}) : {};
+      pinOk = !!pins[cracha.id] && String(pins[cracha.id]) === String(cracha.pin);
+    }
+    if (!pinOk) {
+      alert("⚠️ Acesso Restrito: entre pelo painel e digite o seu PIN.");
       window.location.href = `dashboard.html?tenant=${encodeURIComponent(tenantId)}`;
       return; 
     }
 
-    profPills.innerHTML = `<button class="pill-btn active" data-id="todos">💰 Todos (Geral)</button>`;
-    
-    if (config.professionals) {
-      config.professionals.forEach(p => {
-        profPills.innerHTML += `<button class="pill-btn" data-id="${p.id}">✂️ ${p.name}</button>`;
-      });
-    }
+    profSelecionadoAtual = cracha.id;
+    const eu = (config.professionals || []).find(p => p.id === cracha.id);
+    profPills.innerHTML = `<button class="pill-btn active" data-id="${cracha.id}">✂️ ${eu ? eu.name : cracha.id}</button>`;
 
     document.querySelectorAll(".pill-btn").forEach(btn => {
       btn.addEventListener("click", (e) => {
