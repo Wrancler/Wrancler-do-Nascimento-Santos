@@ -1,5 +1,5 @@
 import { getAuth } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-import { collection, query, where, getDocs } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { collection, query, where, getDocs, doc, getDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 import { db } from "../../firebase/config.js";
 import { getTenantConfig } from "../../firebase/tenants.js";
 
@@ -48,7 +48,14 @@ async function initFinanceiro() {
     
     // 🔥 CORREÇÃO: Verifica tanto localStorage quanto sessionStorage
     const cracha = localStorage.getItem("crachaFinanceiro_" + tenantId) || sessionStorage.getItem("crachaFinanceiro");
-    if (!config.financePin || cracha !== String(config.financePin)) {
+    // 🔒 PIN do gestor no documento separado (tenantsPrivate); o financePin antigo fica só como reserva
+    let pinGestor = config.financePin ? String(config.financePin) : "";
+    try {
+      const priv = await getDoc(doc(db, "tenantsPrivate", tenantId));
+      const pins = priv.exists() ? (priv.data().pins || {}) : {};
+      if (pins.admin) pinGestor = String(pins.admin);
+    } catch (e) { console.error("Erro ao ler o PIN do gestor:", e); }
+    if (!pinGestor || cracha !== pinGestor) {
       alert("⚠️ Acesso Restrito: Digite o PIN correto no painel para acessar.");
       window.location.href = `dashboard.html?tenant=${encodeURIComponent(tenantId)}`;
       return; 

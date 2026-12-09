@@ -2,6 +2,7 @@ import { generateAvailableSlots } from "../services/slotGenerator.js";
 import { getAppointments } from "../firebase/appointments.js";
 import { createAppointment } from "../firebase/createAppointment.js";
 import { getTenantConfig } from "../firebase/tenants.js";
+import { horariosDoDia, intervaloDoBarbeiro } from "../services/horarios.js";
 // 🔥 SECURITY: Auth anônimo para cumprir as Security Rules do Firebase
 import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
 
@@ -17,6 +18,8 @@ let workingHoursByDay = null; // 🔥 Horários por dia da semana
 let servicesById = {};
 let closedDays = []; // 🔥 Dias da semana fechados (0=Dom, 1=Seg... 6=Sáb)
 let bookingDays = 15; // 🔥 Quantos dias à frente o cliente pode agendar
+let hoursByProf = {}; // 🕐 Horário de cada barbeiro (o gestor define no painel)
+let profsConfig = []; // Barbeiros da barbearia (para saber o horário de cada um)
 
 // Estado da seleção
 let selectedProfessionalId = null;
@@ -47,6 +50,8 @@ async function initTenant() {
     workingHoursByDay = config.workingHoursByDay || null; // 🔥 Horários por dia
     closedDays = config.closedDays || []; // 🔥 Lê do Firestore
     bookingDays = config.bookingDays || 15; // 🔥 Dias de antecedência configurável
+    hoursByProf = config.hoursByProf || {}; // 🕐 Horário por barbeiro
+    profsConfig = config.professionals || [];
 
     // 🔥 O PULO DO GATO MULTI-TENANT: NOME, TÍTULO E LOGO
     const tenantName = config.name || "Agendamento Premium";
@@ -218,6 +223,7 @@ async function initTenant() {
     renderDateCards(); // 🔥 Renderiza após closedDays estar carregado
     preselectFromUrl();
     updateScheduleLockState();
+    if (selectedProfessionalId) renderDateCards(); // 🕐 marca os dias do barbeiro que veio no link
 
     // 🔥 O TOQUE PREMIUM: Revela a tela inteira de uma vez, sem piscar nada
     const appBody = document.getElementById("appBody");
@@ -416,6 +422,7 @@ professionalsDiv.addEventListener("click", (e) => {
   slotsDiv.innerHTML = "";
   updateScheduleLockState();
 
+  renderDateCards(); // 🕐 cada barbeiro tem os seus dias fechados
   if (dateInput.value && selectedServiceId) renderSlots();
 
   smoothScrollToId("servicesSection", "start");
@@ -458,6 +465,11 @@ async function renderSlots() {
   }
 
   const service = servicesById[selectedServiceId];
+
+  // 🕐 Horário do barbeiro neste dia (semana + datas especiais; sem horário próprio, vale a regra da barbearia)
+  const periodosDoDia = horariosDoDia(cfgHorarios(), selectedProfessionalId, date);
+  if (!periodosDoDia.length) { mostrarDiaFechado(); return; }
+
   setSlotsLoading("Carregando...");
 
   try {
@@ -467,16 +479,11 @@ async function renderSlots() {
       date
     });
 
-    // 🔥 Usa horário específico do dia se workingHoursByDay estiver configurado
-    const diaSemana = new Date(date + "T12:00:00").getDay();
-    const horariosDodia = workingHoursByDay
-      ? (workingHoursByDay[String(diaSemana)] || workingHours)
-      : workingHours;
-
     const slots = generateAvailableSlots(
-      horariosDodia,
+      periodosDoDia,
       appointments,
-      service.durationMinutes
+      service.durationMinutes,
+      intervaloDoBarbeiro(hoursByProf, selectedProfessionalId) || service.durationMinutes // 🕐 de quanto em quanto tempo (ou a duração do serviço)
     );
 
     let finalSlots = slots;
@@ -530,6 +537,34 @@ async function renderSlots() {
   }
 }
 
+// 🕐 HORÁRIO POR BARBEIRO
+function cfgHorarios() {
+  return { hoursByProf, workingHours, workingHoursByDay, closedDays };
+}
+
+// Dia fechado: para o barbeiro escolhido; sem barbeiro escolhido, só se todos estiverem fechados
+function diaFechadoNoSite(iso) {
+  const cfg = cfgHorarios();
+  if (selectedProfessionalId) return horariosDoDia(cfg, selectedProfessionalId, iso).length === 0;
+  const equipe = profsConfig.length ? profsConfig : [{ id: null }];
+  return equipe.every(p => horariosDoDia(cfg, p.id, iso).length === 0);
+}
+
+function mostrarDiaFechado() {
+  const barbeiro = profsConfig.find(p => p.id === selectedProfessionalId);
+  const fone = String((barbeiro && barbeiro.phone) || barberWhatsapp || "").replace(/[^\d]/g, "");
+  slotsDiv.innerHTML = `
+    <div style="background:#1a0000; border:1px solid #ff5555; border-radius:16px; padding:20px; text-align:center;">
+      <div style="font-size:32px; margin-bottom:10px;">🚫</div>
+      <div style="color:#ff5555; font-weight:700; font-size:15px; margin-bottom:8px;">${barbeiro ? "Fechado neste dia" : "Barbearia Fechada"}</div>
+      <div style="color:#888; font-size:13px; line-height:1.5;">Este dia não está disponível para agendamentos.<br>Para mais informações, entre em contato com o barbeiro.</div>
+      <a href="https://wa.me/${fone}" target="_blank" style="display:inline-block; margin-top:16px; background:#25D366; color:#111; font-weight:700; padding:10px 20px; border-radius:10px; text-decoration:none; font-size:13px;">💬 Falar com o Barbeiro</a>
+    </div>
+  `;
+  selectedTime = null;
+  updateSummaryCard();
+}
+
 // 🔥 NOVO GATILHO: Dispara o agendamento através do botão final
 const btnConfirmBooking = document.getElementById("btnConfirmBooking");
 if (btnConfirmBooking) {
@@ -549,6 +584,7 @@ async function handleCreateAppointment(time, date, clickedBtn) {
 
   if (!selectedProfessionalId) return alert("Escolha um barbeiro.");
   if (!selectedServiceId) return alert("Escolha um serviço.");
+  if (!horariosDoDia(cfgHorarios(), selectedProfessionalId, date).length) return alert("Esse barbeiro não atende nesse dia. Escolha outro dia.");
   if (!clientName) return alert("Digite seu nome.");
   
   const cleanPhone = formatPhoneDigits(clientPhone);
@@ -665,9 +701,10 @@ function renderDateCards() {
     const day = String(d.getDate()).padStart(2, '0');
     const isoDate = `${year}-${month}-${day}`;
 
-    const isClosed = closedDays.includes(d.getDay())
+    const isClosed = diaFechadoNoSite(isoDate); // 🕐 por barbeiro (sem barbeiro escolhido: só se todos estiverem fechados)
     const card = document.createElement("div");
     card.className = "date-card";
+    if (isoDate === document.getElementById("date").value) card.classList.add("is-selected"); // mantém o dia escolhido ao redesenhar
 
     if (isClosed) {
       card.style.opacity = "0.5";
@@ -683,15 +720,7 @@ function renderDateCards() {
         card.classList.add("is-selected");
         const dateInput = document.getElementById("date");
         dateInput.value = isoDate;
-        const slotsDiv = document.getElementById("slots");
-        slotsDiv.innerHTML = `
-          <div style="background:#1a0000; border:1px solid #ff5555; border-radius:16px; padding:20px; text-align:center;">
-            <div style="font-size:32px; margin-bottom:10px;">🚫</div>
-            <div style="color:#ff5555; font-weight:700; font-size:15px; margin-bottom:8px;">Barbearia Fechada</div>
-            <div style="color:#888; font-size:13px; line-height:1.5;">Este dia não está disponível para agendamentos.<br>Para mais informações, entre em contato com o barbeiro.</div>
-            <a href="https://wa.me/${barberWhatsapp}" target="_blank" style="display:inline-block; margin-top:16px; background:#25D366; color:#111; font-weight:700; padding:10px 20px; border-radius:10px; text-decoration:none; font-size:13px;">💬 Falar com o Barbeiro</a>
-          </div>
-        `;
+        mostrarDiaFechado();
       });
     } else {
       card.innerHTML = `
