@@ -9,6 +9,9 @@ function getParam(name) {
 const tenantId = getParam("tenant") || "tenant-demo";
 
 let profSelecionadoAtual = "todos"; 
+let timerPeriodo = null;          // espera ao digitar datas no "Período Personalizado"
+let buscaAtual = 0;               // identifica a busca mais recente (descarta respostas antigas)
+const DATA_MINIMA = "2020-01-01"; // ignora anos parciais enquanto digita (ex.: 0002, 0202)
 
 // ==========================================
 // 1. SEGURANÇA E NAVEGAÇÃO 
@@ -77,6 +80,7 @@ async function initFinanceiro() {
 // 3. ROLETA DE DATAS
 // ==========================================
 function definirFiltro(inicio, fim) {
+  clearTimeout(timerPeriodo); // cancela espera pendente de datas digitadas
   dateStart.value = inicio;
   dateEnd.value = fim;
   calcularFinancas();
@@ -127,14 +131,66 @@ function renderFinanceDateCards() {
   }
 }
 
-dateStart.addEventListener("change", () => { document.querySelectorAll("#financeDateSlider .date-card").forEach(c => c.classList.remove("is-selected")); calcularFinancas(); });
-dateEnd.addEventListener("change", () => { document.querySelectorAll("#financeDateSlider .date-card").forEach(c => c.classList.remove("is-selected")); calcularFinancas(); });
+// 🔥 ECONOMIA DE LEITURAS: no PC, digitar o ano dispara uma busca a cada dígito (0002, 0020, 0202, 2026).
+// Agora espera a digitação terminar e ignora datas inválidas ou anteriores a 2020.
+function aoMudarPeriodoPersonalizado() {
+  document.querySelectorAll("#financeDateSlider .date-card").forEach(c => c.classList.remove("is-selected"));
+  clearTimeout(timerPeriodo);
+  timerPeriodo = setTimeout(() => {
+    const ini = dateStart.value;
+    const fim = dateEnd.value;
+    if (!ini || !fim) return;
+    if (ini < DATA_MINIMA || fim < DATA_MINIMA || ini > fim) {
+      buscaAtual++;
+      totCortes.textContent = "—";
+      totValor.textContent = "—";
+      if (totAgendamentos) totAgendamentos.textContent = "—";
+      financeList.innerHTML = "<p style='color: #888; text-align: center; padding: 40px 20px;'>Período inválido. Use datas a partir de 2020, com o início antes do fim.</p>";
+      return;
+    }
+    calcularFinancas();
+  }, 700);
+}
+dateStart.addEventListener("change", aoMudarPeriodoPersonalizado);
+dateEnd.addEventListener("change", aoMudarPeriodoPersonalizado);
+
+// 🔥 ECONOMIA DE LEITURAS: busca só o período escolhido (índice tenantId + date) e guarda por 2 min.
+// Antes lia TODOS os agendamentos da barbearia a cada toque.
+let cachePeriodo = { chave: null, quando: 0, promessa: null };
+const CACHE_MS = 2 * 60 * 1000;
+function buscarAgendamentosDoPeriodo(start, end) {
+  const chave = `${tenantId}|${start}|${end}`;
+  if (cachePeriodo.promessa && cachePeriodo.chave === chave && (Date.now() - cachePeriodo.quando) < CACHE_MS) {
+    return cachePeriodo.promessa;
+  }
+  const promessa = (async () => {
+    let snap;
+    try {
+      const q = query(collection(db, "appointments"), where("tenantId", "==", tenantId), where("date", ">=", start), where("date", "<=", end));
+      snap = await getDocs(q);
+    } catch (err) {
+      if (err && err.code !== "failed-precondition") throw err;
+      console.warn("⚠️ Falta o índice (tenantId + date). Crie pelo link:", err.message);
+      snap = await getDocs(query(collection(db, "appointments"), where("tenantId", "==", tenantId)));
+    }
+    return snap.docs.map(d => d.data());
+  })();
+  cachePeriodo = { chave, quando: Date.now(), promessa };
+  promessa.catch(() => { if (cachePeriodo.promessa === promessa) cachePeriodo = { chave: null, quando: 0, promessa: null }; });
+  return promessa;
+}
+
+// 🔥 SEGURANÇA: textos vindos do cliente nunca entram no HTML sem escapar
+function esc(valor) {
+  return String(valor ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
 
 
 // ==========================================
 // 4. MOTOR DE CÁLCULO FINANCEIRO
 // ==========================================
 async function calcularFinancas() {
+  const minhaBusca = ++buscaAtual; // só a busca mais recente pode atualizar a tela
   financeList.innerHTML = "<p style='color: #888; text-align: center; padding: 20px;'>A calcular finanças...</p>";
   totCortes.textContent = "...";
   totValor.textContent = "...";
@@ -144,15 +200,14 @@ async function calcularFinancas() {
   if (!start || !end) return;
 
   try {
-    const q = query(collection(db, "appointments"), where("tenantId", "==", tenantId));
-    const snap = await getDocs(q);
+    const docsDoPeriodo = await buscarAgendamentosDoPeriodo(start, end);
+    if (minhaBusca !== buscaAtual) return; // chegou uma busca mais nova: descarta esta
     
     let agendamentosValidos = [];
     let valorAcumulado = 0;
     let totalAgendamentosCount = 0; // Conta o movimento total da loja
 
-    snap.forEach(d => {
-      const app = d.data();
+    docsDoPeriodo.forEach(app => {
       
       if (app.date >= start && app.date <= end && (profSelecionadoAtual === "todos" || app.professionalId === profSelecionadoAtual)) {
         
@@ -202,13 +257,13 @@ async function calcularFinancas() {
 
       item.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #222; padding-bottom: 12px; margin-bottom: 12px;">
-          <div style="color: #e0b976; font-weight: 600; font-size: 14px;">📅 ${dataFormatada} às ${app.startTime}</div>
-          <div style="background: rgba(224,185,118,0.1); color: #e0b976; padding: 4px 10px; border-radius: 8px; font-size: 11px; text-transform: uppercase;">${profName}</div>
+          <div style="color: #e0b976; font-weight: 600; font-size: 14px;">📅 ${esc(dataFormatada)} às ${esc(app.startTime)}</div>
+          <div style="background: rgba(224,185,118,0.1); color: #e0b976; padding: 4px 10px; border-radius: 8px; font-size: 11px; text-transform: uppercase;">${esc(profName)}</div>
         </div>
         <div style="display: flex; justify-content: space-between; align-items: center;">
           <div>
-            <div style="color: #fff; font-weight: bold; font-size: 16px; margin-bottom: 4px;">${app.clientName || 'Sem Nome'}</div>
-            <div style="color: #888; font-size: 13px;">✂️ ${app.serviceName || 'Serviço'}</div> 
+            <div style="color: #fff; font-weight: bold; font-size: 16px; margin-bottom: 4px;">${esc(app.clientName || 'Sem Nome')}</div>
+            <div style="color: #888; font-size: 13px;">✂️ ${esc(app.serviceName || 'Serviço')}</div> 
           </div>
           <div style="font-size: 20px; font-weight: bold; color: #fff;">
             R$ ${precoFormatado}
@@ -219,6 +274,7 @@ async function calcularFinancas() {
     });
 
   } catch (error) {
+    if (minhaBusca !== buscaAtual) return;
     console.error("Erro ao buscar dados financeiros:", error);
     financeList.innerHTML = `<p style='color: #ff5555; text-align: center;'>Erro: ${error.message}</p>`;
   }

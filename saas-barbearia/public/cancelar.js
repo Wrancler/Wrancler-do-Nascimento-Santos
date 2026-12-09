@@ -1,4 +1,4 @@
-import { collection, query, where, getDocs, doc, updateDoc, getDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+import { collection, query, where, getDocs, doc, updateDoc, getDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
 import { db } from "../firebase/config.js"; 
 
 const urlParams = new URLSearchParams(window.location.search);
@@ -18,6 +18,7 @@ const btnConfirmCancel = document.getElementById("btnConfirmCancel");
 const btnKeep = document.getElementById("btnKeep");
 
 let docRefToUpdate = null; // Vai guardar o caminho exato para cancelar depois
+let appDataAtual = null;   // dados do agendamento (para liberar o horário depois)
 
 async function init() {
   if (!appointmentId) {
@@ -69,6 +70,14 @@ async function init() {
       return;
     }
 
+    // 🔥 Atendimento já finalizado não pode ser cancelado (sumiria do financeiro)
+    if (appData.status === "completed") {
+      loadingText.textContent = "Este atendimento já foi finalizado. Para dúvidas, fale com a barbearia.";
+      return;
+    }
+
+    appDataAtual = appData;
+
     const dataSalva = appData.date || "";
     const dataFormatada = dataSalva.includes("-") ? dataSalva.split("-").reverse().join("/") : dataSalva;
     
@@ -102,6 +111,7 @@ if (btnConfirmCancel) {
     try {
       // 🎯 Tiro certeiro: Atualiza exatamente o documento que o farejador encontrou
       await updateDoc(docRefToUpdate, { status: "cancelled" });
+      await liberarHorario(docRefToUpdate.id, appDataAtual); // 🔥 o horário volta a aparecer para outros clientes
 
       appointmentInfo.style.display = "none";
       successMessage.style.display = "block";
@@ -112,6 +122,23 @@ if (btnConfirmCancel) {
       btnConfirmCancel.disabled = false;
     }
   });
+}
+
+// 🔥 Antes o cancelamento pelo cliente não liberava o horário: ele só voltava
+// quando o barbeiro tocava em "Excluir da Tela". Agora libera na hora.
+async function liberarHorario(id, app) {
+  try {
+    await deleteDoc(doc(db, "appointmentsPublic", id));
+  } catch (e) { console.error("Erro ao liberar a agenda pública:", e); }
+
+  try {
+    if (!app || !app.tenantId || !app.professionalId || !app.date || !app.startTime) return;
+    const lockId = `${app.tenantId}_${app.professionalId}_${app.date}_${app.startTime}`.replace(/\s+/g, "");
+    const lockRef = doc(db, "slotLocks", lockId);
+    const lockSnap = await getDoc(lockRef);
+    // só apaga a trava se ela for deste agendamento
+    if (lockSnap.exists() && lockSnap.data().appointmentId === id) await deleteDoc(lockRef);
+  } catch (e) { console.error("Erro ao liberar a trava do horário:", e); }
 }
 
 if (btnKeep) {

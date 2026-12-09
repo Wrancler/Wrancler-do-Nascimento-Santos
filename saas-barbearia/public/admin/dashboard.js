@@ -18,16 +18,22 @@ let selectedBlockTime = null;
 let currentSnapshotUnsubscribe = null;
 let servicesData = []; 
 let profissionaisConfig = []; 
+let agendaInterval = null;   // 🔥 de quantos em quantos minutos começam os horários (⚙️ Config)
+let financePinConfig = null; // PIN do financeiro já carregado (evita uma leitura a cada clique)
 
 initDashboard();
 
 const btnFinanceiro = document.getElementById("btnFinanceiro");
 if (btnFinanceiro) {
   btnFinanceiro.addEventListener("click", async () => {
-    const config = await getTenantConfig(tenantId);
+    let pinCorreto = financePinConfig;
+    if (!pinCorreto) {
+      try { pinCorreto = (await getTenantConfig(tenantId)).financePin; }
+      catch (e) { console.error(e); return alert("Sem conexão com o servidor. Tente de novo."); }
+    }
     const pinDigitado = prompt("🔒 Digite o PIN do Gestor para aceder ao Financeiro:");
     if (pinDigitado === null) return; 
-    if (config.financePin && pinDigitado === String(config.financePin)) {
+    if (pinCorreto && pinDigitado === String(pinCorreto)) {
       sessionStorage.setItem("crachaFinanceiro", pinDigitado);
       window.location.href = `financeiro.html?tenant=${encodeURIComponent(tenantId)}`;
     } else {
@@ -55,6 +61,8 @@ async function initDashboard() {
     workingHours = config.workingHours || [];
     servicesData = config.services || []; 
     profissionaisConfig = config.professionals || []; 
+    agendaInterval = Number(config.slotInterval) > 0 ? Number(config.slotInterval) : null;
+    financePinConfig = config.financePin || null;
     
     // 🔥 GATILHO DE FATURAÇÃO
     if (config.vencimento) {
@@ -82,14 +90,7 @@ async function initDashboard() {
       });
     }
 
-    if (config.services) {
-      config.services.forEach(s => {
-        const opt = document.createElement("option");
-        opt.value = s.id;
-        opt.textContent = `${s.name} (${s.duration} min) - R$${s.price}`;
-        manualServiceSelect.appendChild(opt);
-      });
-    }
+    preencherServicosManual();
     
     renderConfigPanel();
   } catch(e) { console.error("Erro config", e); }
@@ -101,6 +102,19 @@ async function initDashboard() {
   manualTimeSelect.addEventListener("change", () => { btnConfirmManual.disabled = !manualTimeSelect.value; });
 
   renderAdminDateCards();
+}
+
+// Lista de serviços do "Novo Agendamento" (refeita quando o gestor edita um serviço)
+function preencherServicosManual() {
+  const atual = manualServiceSelect.value;
+  manualServiceSelect.innerHTML = '<option value="">Selecione o Serviço...</option>';
+  servicesData.filter(s => Number(s.duration) > 0).forEach(s => {
+    const opt = document.createElement("option");
+    opt.value = s.id;
+    opt.textContent = `${s.name} (${s.duration} min) - R$${s.price}`;
+    manualServiceSelect.appendChild(opt);
+  });
+  if (atual && servicesData.some(s => s.id === atual)) manualServiceSelect.value = atual;
 }
 
 function verificarFaturamento(vencimentoStr) {
@@ -207,6 +221,8 @@ function renderConfigPanel() {
   const teamList = document.getElementById("configTeamList");
   servicesList.innerHTML = ""; teamList.innerHTML = "";
 
+  renderConfigAgenda(servicesList);
+
   profissionaisConfig.forEach(p => {
     teamList.innerHTML += `
       <div class="config-list-item">
@@ -222,18 +238,104 @@ function renderConfigPanel() {
             ${s.image ? `<img src="${s.image}" style="width:36px; height:36px; border-radius:8px; object-fit:cover;">` : ''}
             <div><strong>${s.name}</strong><br><span>${s.duration} min • R$ ${s.price}</span></div>
         </div>
-        <button class="btnRemoverServico" data-index="${index}" style="background:transparent; border:none; color:#ff5555; cursor:pointer; font-size:18px;">❌</button>
+        <div style="display:flex; align-items:center; gap:6px;">
+          <button class="btnEditarServico" data-index="${index}" title="Alterar valor e duração" style="background:transparent; border:1px solid #444; color:#E2E8F0; border-radius:8px; padding:6px 10px; cursor:pointer; font-size:12px;">✏️ Editar</button>
+          <button class="btnRemoverServico" data-index="${index}" style="background:transparent; border:none; color:#ff5555; cursor:pointer; font-size:18px;">❌</button>
+        </div>
       </div>`;
+  });
+
+  // 🔥 EDITAR VALOR E DURAÇÃO de um serviço (ex.: corte de 1 hora)
+  document.querySelectorAll(".btnEditarServico").forEach(btn => {
+    btn.addEventListener("click", async (e) => {
+      const index = Number(e.currentTarget.getAttribute("data-index"));
+      const s = servicesData[index];
+      if (!s) return;
+
+      const precoResp = prompt(`Valor de "${s.name}" (R$):`, s.price);
+      if (precoResp === null) return;
+      const precoTxt = String(precoResp).trim().replace(",", ".");
+      const preco = Number(precoTxt);
+      if (precoTxt === "" || !isFinite(preco) || preco < 0) return alert("Valor inválido. Digite só números, ex.: 35 ou 35,50.");
+
+      const durResp = prompt(`Duração de "${s.name}" em minutos:\n(ex.: 60 = 1 hora)`, s.duration);
+      if (durResp === null) return;
+      const dur = Number(String(durResp).trim());
+      if (!Number.isInteger(dur) || dur < 5 || dur > 480) return alert("Duração inválida. Use minutos inteiros, ex.: 30, 45 ou 60.");
+
+      if (preco === Number(s.price) && dur === Number(s.duration)) return;
+
+      const antes = { price: s.price, duration: s.duration };
+      s.price = preco; s.duration = dur;
+      const ok = await salvarConfiguracoes(false);
+      if (!ok) { s.price = antes.price; s.duration = antes.duration; renderConfigPanel(); return; }
+
+      preencherServicosManual(); updateManualSlots();
+      alert(`✅ "${s.name}" atualizado: R$ ${preco.toFixed(2).replace(".", ",")} • ${dur} min`);
+    });
   });
 
   document.querySelectorAll(".btnRemoverServico").forEach(btn => {
     btn.addEventListener("click", async (e) => {
       if(!confirm("Remover este serviço do site?")) return;
-      const index = e.target.getAttribute("data-index");
-      servicesData.splice(index, 1); 
-      await salvarConfiguracoes(true);
+      const index = Number(e.currentTarget.getAttribute("data-index"));
+      const removido = servicesData.splice(index, 1);
+      const ok = await salvarConfiguracoes(true);
+      if (!ok) { servicesData.splice(index, 0, ...removido); renderConfigPanel(); return; }
+      preencherServicosManual(); updateManualSlots();
     });
   });
+}
+
+// 🔥 CARTÃO "HORÁRIOS DA AGENDA": o gestor escolhe de quantos em quantos minutos os horários começam
+function renderConfigAgenda(servicesList) {
+  let box = document.getElementById("configAgendaBox");
+  if (!box) {
+    const cardServicos = servicesList.closest(".premium-card");
+    box = document.createElement("div");
+    box.id = "configAgendaBox";
+    box.className = "premium-card";
+    cardServicos.parentNode.insertBefore(box, cardServicos);
+  }
+  const texto = agendaInterval
+    ? `De ${agendaInterval} em ${agendaInterval} minutos`
+    : "Segue a duração de cada serviço";
+  box.innerHTML = `
+    <h3>🕐 Horários da Agenda</h3>
+    <div class="config-list-item">
+      <div><strong>${texto}</strong><br><span>Vale para o site do cliente e para o painel.</span></div>
+      <button id="btnEditarIntervalo" style="background:transparent; border:1px solid #444; color:#E2E8F0; border-radius:8px; padding:6px 10px; cursor:pointer; font-size:12px;">✏️ Alterar</button>
+    </div>`;
+  document.getElementById("btnEditarIntervalo").addEventListener("click", editarIntervaloAgenda);
+}
+
+async function editarIntervaloAgenda() {
+  const resp = prompt(
+    "De quantos em quantos minutos os horários devem começar?\n\n" +
+    "60 = 09:00, 10:00, 11:00...\n30 = 09:00, 09:30, 10:00...\n\n" +
+    "Digite 0 para seguir a duração de cada serviço.",
+    agendaInterval || 0
+  );
+  if (resp === null) return;
+  const txt = String(resp).trim();
+  const n = Number(txt);
+  if (txt === "" || !Number.isInteger(n) || n < 0 || (n > 0 && (n < 5 || n > 240))) {
+    return alert("Valor inválido. Use minutos inteiros entre 5 e 240, ou 0.");
+  }
+  const novo = n === 0 ? null : n;
+  if (novo === agendaInterval) return;
+
+  try {
+    await updateDoc(doc(db, "tenants", tenantId), { slotInterval: novo || 0 });
+    agendaInterval = novo;
+    renderConfigPanel(); renderBlockSlots(); updateManualSlots();
+    alert(novo
+      ? `✅ Pronto! Os horários agora começam de ${novo} em ${novo} minutos.`
+      : "✅ Pronto! Os horários agora seguem a duração de cada serviço.");
+  } catch (e) {
+    console.error(e);
+    alert("❌ Não foi possível gravar. Verifique a internet e tente de novo.");
+  }
 }
 
 const imageSheetOverlay = document.getElementById("imageSheetOverlay");
@@ -246,18 +348,26 @@ document.getElementById("btnAddNewService").addEventListener("click", async () =
   if (!nome) return;
   const preco = prompt("Preço (ex: 70):");
   if (!preco) return;
+  const precoNum = Number(String(preco).trim().replace(",", "."));
+  if (!isFinite(precoNum) || precoNum < 0) return alert("Preço inválido. Digite só números, ex.: 70 ou 70,50.");
   const duracao = prompt("Duração em minutos (ex: 60):");
   if (!duracao) return;
+  const duracaoNum = Number(String(duracao).trim());
+  if (!Number.isInteger(duracaoNum) || duracaoNum < 5 || duracaoNum > 480) return alert("Duração inválida. Use minutos inteiros, ex.: 30, 45 ou 60.");
 
   document.getElementById("btnAddNewService").textContent = "A preparar...";
 
   const newId = nome.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, '-');
+  if (!newId.replace(/-/g, "")) { document.getElementById("btnAddNewService").textContent = "+ Adicionar Novo Serviço"; return alert("Nome inválido."); }
+  if (servicesData.some(s => s.id === newId)) { document.getElementById("btnAddNewService").textContent = "+ Adicionar Novo Serviço"; return alert("Já existe um serviço com esse nome. Use ✏️ Editar nele."); }
   currentNewServiceId = newId; 
   const imageUrl = "https://cdn-icons-png.flaticon.com/512/6573/6573138.png"; 
 
-  servicesData.push({ id: newId, name: nome, price: Number(preco), duration: Number(duracao), image: imageUrl });
+  servicesData.push({ id: newId, name: nome, price: precoNum, duration: duracaoNum, image: imageUrl });
   
-  await salvarConfiguracoes(false);
+  const ok = await salvarConfiguracoes(false);
+  if (!ok) { servicesData = servicesData.filter(s => s.id !== newId); renderConfigPanel(); return; }
+  preencherServicosManual();
   imageSheetOverlay.classList.add("is-open");
   document.getElementById("btnAddNewService").textContent = "+ Adicionar Novo Serviço";
 });
@@ -293,13 +403,20 @@ sheetBtnPadrao.addEventListener("click", () => {
 });
 
 async function salvarConfiguracoes(mostrarAlerta = true) {
+  const btnAdd = document.getElementById("btnAddNewService");
   try {
-    document.getElementById("btnAddNewService").textContent = "A gravar...";
+    btnAdd.textContent = "A gravar...";
     await updateDoc(doc(db, "tenants", tenantId), { services: servicesData });
     if (mostrarAlerta) alert("Configurações atualizadas com sucesso!");
-    document.getElementById("btnAddNewService").textContent = "+ Adicionar Novo Serviço";
+    btnAdd.textContent = "+ Adicionar Novo Serviço";
     renderConfigPanel(); 
-  } catch(e) { console.error(e); }
+    return true;
+  } catch(e) {
+    console.error(e);
+    btnAdd.textContent = "+ Adicionar Novo Serviço";
+    alert("❌ Não foi possível gravar. Verifique a internet e tente de novo.");
+    return false;
+  }
 }
 
 function renderAdminDateCards() {
@@ -364,6 +481,11 @@ function loadAppointments(dateStr) {
   } catch (error) { console.error("Erro:", error); }
 }
 
+// 🔥 SEGURANÇA: textos vindos do cliente nunca entram no HTML sem escapar
+function esc(valor) {
+  return String(valor ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
 function renderAppointmentsList() {
   listDiv.innerHTML = "";
   const profFiltro = mainProfFilter ? mainProfFilter.value : "todos";
@@ -393,14 +515,14 @@ function renderAppointmentsList() {
     if (isBlock) {
       item.style.borderLeft = "4px solid #888"; item.style.opacity = "0.8";
       item.innerHTML = `
-        <div class="admin-item__top"><div class="admin-item__time" style="color: ${timeColor};">${timeText} - ${app.endTime || '--:--'}</div><div class="admin-item__prof">${profName}</div></div>
+        <div class="admin-item__top"><div class="admin-item__time" style="color: ${timeColor};">${esc(timeText)} - ${esc(app.endTime || '--:--')}</div><div class="admin-item__prof">${esc(profName)}</div></div>
         <div class="admin-item__client" style="color: #ff5555; font-weight: bold;">⛔ HORÁRIO FECHADO</div>
         <div class="admin-item__service">Bloqueado manualmente pelo Admin</div>`;
     } else {
       item.innerHTML = `
-        <div class="admin-item__top"><div class="admin-item__time" style="color: ${timeColor};">${timeText}</div><div class="admin-item__prof">${profName}</div></div>
-        <div class="admin-item__client">${app.clientName || 'Sem Nome'} <br> <span style="font-size: 0.85rem; color: #aaa;">${app.clientPhone || ''}</span></div>
-        <div class="admin-item__service">${app.serviceName || 'Serviço'}</div>`;
+        <div class="admin-item__top"><div class="admin-item__time" style="color: ${timeColor};">${esc(timeText)}</div><div class="admin-item__prof">${esc(profName)}</div></div>
+        <div class="admin-item__client">${esc(app.clientName || 'Sem Nome')} <br> <span style="font-size: 0.85rem; color: #aaa;">${esc(app.clientPhone || '')}</span></div>
+        <div class="admin-item__service">${esc(app.serviceName || 'Serviço')}</div>`;
     }
 
     const actionsDiv = document.createElement("div"); 
@@ -418,7 +540,7 @@ function renderAppointmentsList() {
       if (!isBlock) {
         buttonsHTML += `<button class="btn-admin" style="background: #4CAF50; color: white; flex: 1;" onclick="finalizarApp('${app.id}', this)">✅ Finalizar</button>`;
         if (app.clientPhone && app.clientPhone.replace(/\D/g, '').length >= 10) {
-          buttonsHTML += `<button class="btn-admin" style="background: rgba(37, 211, 102, 0.1); color: #25D366; border: 1px solid #25D366; flex: 1;" onclick="lembrarApp('${app.clientName}', '${app.serviceName}', '${app.date}', '${app.startTime}', '${app.clientPhone}')">🔔 Lembrar</button>`;
+          buttonsHTML += `<button class="btn-admin" style="background: rgba(37, 211, 102, 0.1); color: #25D366; border: 1px solid #25D366; flex: 1;" onclick="lembrarAppPorId('${app.id}')">🔔 Lembrar</button>`;
         }
       }
       buttonsHTML += `<button class="btn-admin btn-admin--cancel" style="flex: 1;" onclick="cancelarApp('${app.id}', ${isBlock}, this)">${isBlock ? 'Desbloquear Horário' : 'Cancelar'}</button>`;
@@ -435,37 +557,63 @@ async function limparTravasDoAgendamento(appointmentId) {
   try {
     const lockQuery = query(collection(db, "slotLocks"), where("appointmentId", "==", appointmentId));
     const lockSnapshot = await getDocs(lockQuery);
-    lockSnapshot.forEach(async (documento) => {
-      await deleteDoc(doc(db, "slotLocks", documento.id));
-    });
+    await Promise.all(lockSnapshot.docs.map(documento => deleteDoc(doc(db, "slotLocks", documento.id))));
 
     const publicQuery = query(collection(db, "appointmentsPublic"), where("appointmentId", "==", appointmentId));
     const publicSnapshot = await getDocs(publicQuery);
-    publicSnapshot.forEach(async (documento) => {
-      await deleteDoc(doc(db, "appointmentsPublic", documento.id));
-    });
+    await Promise.all(publicSnapshot.docs.map(documento => deleteDoc(doc(db, "appointmentsPublic", documento.id))));
   } catch (error) {
     console.error("Erro ao limpar travas do Firebase:", error);
   }
 }
 
+// 🔥 Se a gravação falhar (sem internet, limite do servidor), avisa e destrava o botão
+function falhaNaAcao(btn, textoOriginal, erro) {
+  console.error(erro);
+  alert("❌ Não foi possível concluir. Verifique a internet e tente de novo.");
+  btn.textContent = textoOriginal; btn.disabled = false;
+}
+
 window.excluirApp = async (id, btn) => { 
+  const textoOriginal = btn.textContent;
   btn.textContent = "A apagar..."; btn.disabled = true;
-  await deleteDoc(doc(db, "appointments", id)); 
-  await limparTravasDoAgendamento(id); // Limpa o lado público
+  try {
+    await deleteDoc(doc(db, "appointments", id));
+    await limparTravasDoAgendamento(id); // Limpa o lado público
+  } catch (e) { falhaNaAcao(btn, textoOriginal, e); }
 };
 
 window.finalizarApp = async (id, btn) => { 
+  const textoOriginal = btn.textContent;
   btn.textContent = "Aguarde..."; btn.disabled = true;
-  await updateDoc(doc(db, "appointments", id), { status: "completed" }); 
-  await limparTravasDoAgendamento(id); // Limpa as travas para segurança
+  try {
+    await updateDoc(doc(db, "appointments", id), { status: "completed" });
+    await limparTravasDoAgendamento(id); // Limpa as travas para segurança
+  } catch (e) { falhaNaAcao(btn, textoOriginal, e); }
 };
 
 window.cancelarApp = async (id, isBlock, btn) => { 
+  const textoOriginal = btn.textContent;
   btn.textContent = "Aguarde..."; btn.disabled = true;
-  await updateDoc(doc(db, "appointments", id), { status: "cancelled" }); 
-  await limparTravasDoAgendamento(id); // Libera o horário para os clientes na hora!
+  try {
+    await updateDoc(doc(db, "appointments", id), { status: "cancelled" });
+    await limparTravasDoAgendamento(id); // Libera o horário para os clientes na hora!
+  } catch (e) { falhaNaAcao(btn, textoOriginal, e); }
 };
+
+// Busca os dados pelo id do agendamento (nome com apóstrofo não quebra mais o botão)
+window.lembrarAppPorId = (id) => {
+  const a = allAppointmentsForDay.find(x => x.id === id);
+  if (!a) return;
+  window.lembrarApp(a.clientName || "", a.serviceName || "", a.date, a.startTime, a.clientPhone || "");
+};
+
+// "amanhã (dd/mm)" só quando for mesmo amanhã; senão "no dia dd/mm"
+function rotuloDia(dataIso, dataFormatada) {
+  const amanha = new Date(); amanha.setDate(amanha.getDate() + 1);
+  const amanhaStr = `${amanha.getFullYear()}-${String(amanha.getMonth() + 1).padStart(2, '0')}-${String(amanha.getDate()).padStart(2, '0')}`;
+  return dataIso === amanhaStr ? `amanhã (${dataFormatada})` : `no dia ${dataFormatada}`;
+}
 
 window.lembrarApp = (nome, servico, data, hora, telefone) => {
     let phoneLimpo = telefone.replace(/\D/g, '');
@@ -473,13 +621,15 @@ window.lembrarApp = (nome, servico, data, hora, telefone) => {
     const dataFormatada = data.split("-").reverse().join("/");
     let msg = ''; const hoje = new Date(); const dataHojeStr = `${hoje.getFullYear()}-${String(hoje.getMonth() + 1).padStart(2, '0')}-${String(hoje.getDate()).padStart(2, '0')}`;
     if (data === dataHojeStr) { msg = `Olá *${nome}*! Passando para confirmar o seu horário de *${servico}* HOJE às *${hora}*. Tudo certo? 👍`; } 
-    else { msg = `Olá *${nome}*! Passando para lembrar do seu horário de *${servico}* amanhã (${dataFormatada}) às *${hora}*. Confirmado? 👍`; }
+    else { msg = `Olá *${nome}*! Passando para lembrar do seu horário de *${servico}* ${rotuloDia(data, dataFormatada)} às *${hora}*. Confirmado? 👍`; }
     window.open(`https://api.whatsapp.com/send?phone=${phoneLimpo}&text=${encodeURIComponent(msg)}`, '_blank');
 };
 
-function generateDynamicSlots(workHours, apps, durationMinutes = 30) {
+function generateDynamicSlots(workHours, apps, durationMinutes = 30, stepMinutes = durationMinutes) {
   const slots = [];
   if (!workHours || !Array.isArray(workHours)) return slots;
+  durationMinutes = Number(durationMinutes); stepMinutes = Number(stepMinutes);
+  if (!(durationMinutes > 0) || !(stepMinutes > 0)) return slots; // 🔥 evita travar com duração/intervalo inválido
 
   const occupied = apps.map(app => {
     if (!app || !app.startTime) return null;
@@ -493,7 +643,7 @@ function generateDynamicSlots(workHours, apps, durationMinutes = 30) {
     return { start: String(app.startTime), end: String(end) };
   }).filter(Boolean);
 
-  const saltoDaAgenda = 40; 
+  const saltoDaAgenda = stepMinutes; // 🔥 antes era fixo em 40 min; agora segue o intervalo da agenda
 
   workHours.forEach(period => {
     if (!period || typeof period !== "string" || !period.includes("-")) return;
@@ -529,7 +679,8 @@ function updateManualSlots() {
   const service = servicesData.find(s => s.id === serviceId); if (!service) return;
 
   const profAppointments = allAppointmentsForDay.filter(a => a.professionalId === profId && a.status !== "cancelled");
-  let slots = generateDynamicSlots(workingHours, profAppointments, service.duration);
+  const duracaoServico = Number(service.duration);
+  let slots = generateDynamicSlots(workingHours, profAppointments, duracaoServico, agendaInterval || duracaoServico);
 
   const now = new Date(); const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   if (dateStr === todayStr) {
@@ -548,9 +699,10 @@ btnConfirmManual.addEventListener("click", async () => {
 
   if (!profId || !serviceId || !time) return alert("Preencha Barbeiro, Serviço e Horário.");
   const service = servicesData.find(s => s.id === serviceId);
+  if (!service) return alert("Serviço não encontrado. Atualize a página.");
   btnConfirmManual.textContent = "A agendar..."; btnConfirmManual.disabled = true;
 
-  const [h, m] = time.split(":").map(Number); const total = h * 60 + m + service.duration; 
+  const [h, m] = time.split(":").map(Number); const total = h * 60 + m + Number(service.duration); 
   const endH = String(Math.floor(total / 60)).padStart(2, "0"); const endM = String(total % 60).padStart(2, "0"); const endTime = `${endH}:${endM}`;
 
   try {
@@ -561,7 +713,7 @@ btnConfirmManual.addEventListener("click", async () => {
     });
     manualClientName.value = ""; manualClientPhone.value = ""; manualProfSelect.value = ""; manualServiceSelect.value = ""; updateManualSlots();
     document.getElementById('secaoManual').style.display = 'none'; document.getElementById('btnToggleManual').innerHTML = '➕ Novo Agendamento (Balcão)';
-  } catch (error) { console.error(error); alert("Erro ao criar agendamento manual."); } 
+  } catch (error) { console.error(error); alert(error?.message === "HORARIO_OCUPADO" ? "❌ Esse horário acabou de ser ocupado. Escolha outro." : "Erro ao criar agendamento manual."); } 
   finally { btnConfirmManual.textContent = "Confirmar Horário"; btnConfirmManual.disabled = false; }
 });
 
@@ -578,7 +730,8 @@ function renderBlockSlots() {
   if (!workingHours.length || !profId) { blockSlotsDiv.innerHTML = "<p style='color:#888; font-size:13px;'>Configurações não carregadas.</p>"; return; }
 
   const profAppointments = allAppointmentsForDay.filter(a => a.professionalId === profId && a.status !== "cancelled");
-  let slots = generateDynamicSlots(workingHours, profAppointments, 30); 
+  const tamanhoBloqueio = agendaInterval || 30; // 🔥 bloqueia um horário inteiro da agenda
+  let slots = generateDynamicSlots(workingHours, profAppointments, tamanhoBloqueio, tamanhoBloqueio);
 
   const now = new Date(); const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   if (dateStr === todayStr) {
@@ -605,7 +758,7 @@ if (btnConfirmBlock) {
     const profId = blockProfSelect.value; const dateStr = dateInput.value;
     if (!selectedBlockTime) return;
     btnConfirmBlock.textContent = "A bloquear..."; btnConfirmBlock.disabled = true;
-    const time = selectedBlockTime; const [h, m] = time.split(":").map(Number); const total = h * 60 + m + 30; 
+    const time = selectedBlockTime; const [h, m] = time.split(":").map(Number); const total = h * 60 + m + (agendaInterval || 30); 
     const endH = String(Math.floor(total / 60)).padStart(2, "0"); const endM = String(total % 60).padStart(2, "0"); const endTime = `${endH}:${endM}`;
 
     try {
@@ -638,7 +791,7 @@ if (btnBlockWholeDay) {
         tenantId: tenantId, professionalId: profId, date: dateStr, startTime: "00:00", endTime: "23:59",   
         clientName: "⛔ BLOQUEIO DE AGENDA", clientPhone: "00000000000", serviceName: "Dia Inteiro Fechado", servicePrice: 0, status: "confirmed"
       });
-    } catch (error) { console.error(error); } 
+    } catch (error) { console.error(error); alert(error?.message === "HORARIO_OCUPADO" ? "Este dia já está fechado para esse barbeiro." : "Erro ao fechar o dia."); }
     finally { btnBlockWholeDay.textContent = "🛑 Fechar o Dia Inteiro"; btnBlockWholeDay.disabled = false; }
   });
 }

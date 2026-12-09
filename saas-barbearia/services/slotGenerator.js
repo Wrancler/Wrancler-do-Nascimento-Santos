@@ -12,6 +12,11 @@ export function generateAvailableSlots(
   serviceDuration,
   stepMinutes = serviceDuration
 ) {
+  // 🔥 PROTEÇÃO: duração/intervalo 0, vazio ou texto travariam o navegador (loop infinito)
+  serviceDuration = Number(serviceDuration);
+  stepMinutes = Number(stepMinutes);
+  if (!(serviceDuration > 0) || !(stepMinutes > 0)) return [];
+
   const slots = [];
 
   for (const period of workingHours) {

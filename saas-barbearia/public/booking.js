@@ -12,6 +12,9 @@ const tenantId = getParam("tenant") || "tenant-demo";
 let barberWhatsapp = "";
 let workingHours = [];
 let servicesById = {};
+let profsConfig = [];        // profissionais carregados no início (não relê o Firestore ao agendar)
+let agendaInterval = null;   // 🔥 de quantos em quantos minutos começam os horários (⚙️ Config do painel)
+let ultimaBuscaHorarios = 0; // descarta respostas atrasadas ao trocar de dia rápido
 
 // Estado da seleção
 let selectedProfessionalId = null;
@@ -23,8 +26,10 @@ async function initTenant() {
   try {
     const config = await getTenantConfig(tenantId);
     
-    barberWhatsapp = config.whatsapp.replace(/[^\d]/g, "");
-    workingHours = config.workingHours;
+    barberWhatsapp = String(config.whatsapp || "").replace(/[^\d]/g, "");
+    workingHours = config.workingHours || [];
+    profsConfig = config.professionals || [];
+    agendaInterval = Number(config.slotInterval) > 0 ? Number(config.slotInterval) : null;
 
     // Ajuste dinâmico do Logo (WN Systems Lab)
     const brandLogo = document.querySelector(".brand__mark img");
@@ -97,8 +102,8 @@ async function initTenant() {
       servicesById[s.id] = {
         id: s.id,
         name: s.name,
-        price: s.price,
-        durationMinutes: s.duration
+        price: Number(s.price) || 0,
+        durationMinutes: Number(s.duration)
       };
 
       const btn = document.createElement("button");
@@ -332,6 +337,7 @@ async function renderSlots() {
   }
 
   const service = servicesById[selectedServiceId];
+  const minhaBusca = ++ultimaBuscaHorarios; // 🔥 só a busca mais recente desenha os horários
   setSlotsLoading("Carregando...");
 
   try {
@@ -341,10 +347,13 @@ async function renderSlots() {
       date
     });
 
+    if (minhaBusca !== ultimaBuscaHorarios) return; // o cliente já trocou de dia/serviço
+
     const slots = generateAvailableSlots(
       workingHours,
       appointments,
-      service.durationMinutes
+      service.durationMinutes,
+      agendaInterval || service.durationMinutes // 🔥 intervalo da agenda (ou a duração do serviço)
     );
 
     let finalSlots = slots;
@@ -362,7 +371,7 @@ async function renderSlots() {
     slotsDiv.innerHTML = "";
 
     if (finalSlots.length === 0) {
-      slotsDiv.textContent = "Sem horários disponíveis para hoje. Escolha outro dia.";
+      slotsDiv.textContent = "Sem horários disponíveis neste dia. Escolha outro dia.";
       smoothScrollTo(slotsDiv, "center");
       return;
     }
@@ -392,6 +401,7 @@ async function renderSlots() {
 
     smoothScrollTo(slotsDiv, "center");
   } catch (e) {
+    if (minhaBusca !== ultimaBuscaHorarios) return;
     console.error(e);
     slotsDiv.textContent = "Erro ao carregar horários. Tente novamente.";
     smoothScrollTo(slotsDiv, "center");
@@ -470,8 +480,9 @@ async function handleCreateAppointment(time, date, clickedBtn) {
                 `${linkCancelamento}\n\n` +
                 `COMPROVANTE DE AGENDAMENTO`;
 
-    const config = await getTenantConfig(tenantId);
-    const barbeiroEscolhido = config.professionals.find(p => p.id === selectedProfessionalId);
+    // 🔥 Usa os profissionais já carregados. Antes relia o Firestore aqui: se falhasse,
+    // o cliente via "Erro ao agendar" mesmo com o horário já salvo.
+    const barbeiroEscolhido = profsConfig.find(p => p.id === selectedProfessionalId);
     let telefoneDestino = barberWhatsapp; 
     
     if (barbeiroEscolhido && barbeiroEscolhido.phone) {
